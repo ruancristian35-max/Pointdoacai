@@ -31,6 +31,12 @@ const SUNIZE_URL =
 
 const DELIVERY_FEE_CENTS = 0;
 
+const BLACK_FRIDAY_PRODUCTS = new Set([
+  'Açaí Tradicional',
+  'Açaí Especial',
+  'Milk-shake de Açaí'
+]);
+
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -138,9 +144,9 @@ function validate(body) {
     throw Error('Carrinho inválido.');
   }
 
-  let total = 0;
+  let grossTotal = 0;
 
-  const items = entries.map(item => {
+  const baseItems = entries.map(item => {
     if (
       !item ||
       !Object.hasOwn(catalog, item.name) ||
@@ -166,7 +172,7 @@ function validate(body) {
         0
       );
 
-    total += price * item.qty;
+    grossTotal += price * item.qty;
 
     return {
       name: item.name,
@@ -176,7 +182,72 @@ function validate(body) {
     };
   });
 
-  if (total <= 0 || total > 2000000) {
+  if (grossTotal <= 0 || grossTotal > 2000000) {
+    throw Error('Valor do pedido inválido.');
+  }
+
+  // A cada par de produtos participantes, 1 unidade recebe 75% OFF.
+  // O desconto vai para as unidades de menor preço do carrinho.
+  const eligibleUnits = [];
+
+  baseItems.forEach((item, itemIndex) => {
+    if (!BLACK_FRIDAY_PRODUCTS.has(item.name)) return;
+
+    for (let unitIndex = 0; unitIndex < item.qty; unitIndex++) {
+      eligibleUnits.push({
+        itemIndex,
+        unitIndex,
+        priceCents: item.unit_price_cents
+      });
+    }
+  });
+
+  eligibleUnits.sort((a, b) =>
+    a.priceCents - b.priceCents ||
+    a.itemIndex - b.itemIndex ||
+    a.unitIndex - b.unitIndex
+  );
+
+  const discountedQtyByIndex = baseItems.map(() => 0);
+  const discountCount = Math.floor(eligibleUnits.length / 2);
+
+  for (const unit of eligibleUnits.slice(0, discountCount)) {
+    discountedQtyByIndex[unit.itemIndex]++;
+  }
+
+  const items = [];
+
+  baseItems.forEach((item, itemIndex) => {
+    const discountedQty = discountedQtyByIndex[itemIndex];
+    const fullQty = item.qty - discountedQty;
+
+    if (fullQty > 0) {
+      items.push({
+        ...item,
+        qty: fullQty
+      });
+    }
+
+    if (discountedQty > 0) {
+      const discountCents = Math.round(item.unit_price_cents * 0.75);
+
+      items.push({
+        ...item,
+        qty: discountedQty,
+        unit_price_cents: item.unit_price_cents - discountCents,
+        original_unit_price_cents: item.unit_price_cents,
+        promotion: 'black_friday_75',
+        promotion_discount_cents: discountCents
+      });
+    }
+  });
+
+  const total = items.reduce(
+    (sum, item) => sum + item.unit_price_cents * item.qty,
+    0
+  );
+
+  if (total <= 0) {
     throw Error('Valor do pedido inválido.');
   }
 
@@ -494,6 +565,12 @@ async function checkout(request, env) {
           a.qty === b.qty &&
           a.unit_price_cents ===
             b.unit_price_cents &&
+          (a.original_unit_price_cents ?? null) ===
+            (b.original_unit_price_cents ?? null) &&
+          (a.promotion ?? null) ===
+            (b.promotion ?? null) &&
+          (a.promotion_discount_cents ?? null) ===
+            (b.promotion_discount_cents ?? null) &&
           Array.isArray(a.extras) &&
           a.extras.length ===
             b.extras.length &&
@@ -1943,6 +2020,17 @@ async function load() {
       line(a, 'Endereço', order.delivery_address);
 
       line(b, 'Total', money(order.total_cents));
+      const blackFridayDiscount = (
+        Array.isArray(order.items) ? order.items : []
+      ).reduce((sum, item) =>
+        sum + (
+          item.promotion === 'black_friday_75'
+            ? Number(item.promotion_discount_cents || 0) * Number(item.qty || 1)
+            : 0
+        ), 0);
+      if (blackFridayDiscount > 0) {
+        line(b, 'Desconto Black Friday', '- ' + money(blackFridayDiscount));
+      }
       line(b, 'Pagamento', order.payment_method);
 
       const list = elt('ul');
@@ -1957,6 +2045,15 @@ async function load() {
           (item.qty || 1) +
           ' × ' +
           (item.name || 'Produto') +
+          (
+            item.promotion === 'black_friday_75'
+              ? ' — BLACK FRIDAY 75% OFF (de ' +
+                money(item.original_unit_price_cents) +
+                ' por ' +
+                money(item.unit_price_cents) +
+                ' por unidade)'
+              : ''
+          ) +
           (
             Array.isArray(item.extras) && item.extras.length
               ? ' (' + item.extras.join(', ') + ')'
